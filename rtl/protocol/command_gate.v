@@ -12,9 +12,13 @@ module command_gate (
     input wire [15:0] request_session,
     input wire [63:0] request_data,
     input wire invoice_space,
+    input wire bypass_allowed,
+    input wire urgent_space,
+    input wire normal_space,
     input wire [4:0] decision,
     input wire [159:0] decision_data,
-    output wire closing,
+    output reg closing,
+    output reg queued_close,
     output wire fire,
     output reg well_formed,
     output reg response_valid,
@@ -30,6 +34,9 @@ module command_gate (
     reg known;
     wire response_space = !response_valid || response_ready;
     wire close_opcode = request_op == `OP_FINISH || request_op == `OP_CANCEL;
+    wire qualified_close = well_formed && close_opcode && decision == `ST_OK;
+    wire request_urgent = request_data[0];
+    wire queue_space = request_urgent ? urgent_space : normal_space;
 
     always @* begin
         session_required = 1'b0;
@@ -51,7 +58,7 @@ module command_gate (
             end
             `OP_FINISH, `OP_CANCEL: begin
                 session_required = 1'b1;
-                body_ok = request_data == 0;
+                body_ok = request_data[63:1] == 0;
             end
             `OP_SESSION, `OP_RATE_READ,
             `OP_METER, `OP_CHARGE: begin
@@ -82,8 +89,23 @@ module command_gate (
                       (session_required ? request_session != 0 : request_session == 0);
     end
 
-    assign closing = well_formed && close_opcode && decision == `ST_OK;
-    assign request_ready = !rst && response_space && (!closing || invoice_space);
+    always @* begin
+        closing = 1'b0;
+        queued_close = 1'b0;
+        if (qualified_close) begin
+            if (invoice_space && bypass_allowed) begin
+                // 真正空闲槽，或无等待凭证时可用同拍弹出信用：凭证直入 spool。
+                closing = 1'b1;
+            end else if (queue_space) begin
+                // 槽位仅由同拍弹出释放且已有等待凭证，或 spool 已满：受理到
+                // 并行等待区，把弹出信用让给先到的等待选派。
+                queued_close = 1'b1;
+            end
+        end
+    end
+
+    assign request_ready = !rst && response_space &&
+                           (!qualified_close || invoice_space || queue_space);
     assign fire = request_valid && request_ready;
 
     always @(posedge clk) begin
@@ -99,7 +121,7 @@ module command_gate (
             response_op <= request_op;
             response_bay <= request_bay;
             response_tag <= request_tag;
-            response_status <= decision;
+            response_status <= queued_close ? `ST_PENDING : decision;
             response_data <= decision_data;
         end else if (response_ready) begin
             response_valid <= 1'b0;

@@ -34,4 +34,5 @@
 `define ST_PHASE       5'd16
 `define ST_EXHAUSTED   5'd17
 `define ST_LIMIT       5'd18
+`define ST_PENDING     5'd19
 `endif

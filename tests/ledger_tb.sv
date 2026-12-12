@@ -159,64 +159,115 @@ module ledger_tb;
             transact(`OP_TOTALS, 0, 0, 0, `ST_OK);
             expect_eq(result[114:112], 4, "bounded invoice occupancy");
             expect_eq(result[117:115], 4, "high water");
+
+            // Session 5 qualifies for a close while the spool is saturated.
+            // Instead of blocking the shared request port it is accepted into
+            // the ordinary waiting class with a distinct pending verdict.
             open_bay(0, 5, 0, 3, 20);
             sample(0, 5, 3, 0, 100, `ST_OK);
             sample(0, 5, 3, 1, 110, `ST_OK);
             transact(`OP_FINISH, 0, 6, 0, `ST_ID);
             transact(`OP_CLEAR, 0, 0, 0, `ST_FROZEN);
-            transact(`OP_ACCOUNT, 0, 0, 1, `ST_OK);
-            expect_eq(result[63:0], 30, "four enqueued amounts sum to 30");
 
             @(negedge clk);
             drive(`OP_FINISH, 0, 5, 0);
             commanded_at_wait = command_count;
             delivered_at_wait = transfer_count;
-            repeat (5) begin
-                #1;
-                expect_eq(request_ready, 0, "valid close waits for real invoice credit");
-                expect_eq(invoice_data, full_head, "full queue head stable");
-                @(posedge clk);
-                #1;
-                expect_eq(command_count, commanded_at_wait, "stalled close stays open");
-                expect_eq(transfer_count, delivered_at_wait, "downstream accepted nothing");
-                @(negedge clk);
-            end
-            invoice_ready = 1;
+            // The next edge accepts the close into the ordinary waiting area.
             #1;
-            expect_eq(request_ready, 1, "same-edge pop makes credit");
+            expect_eq(request_ready, 1, "qualified close is accepted, never head-of-line blocked");
             @(posedge clk);
             #1;
-            expect_eq(last_invoice, full_head, "oldest prior to new invoice");
-            expect_eq(response_status, `ST_OK, "fifth invoice posted exactly when pop releases space");
+            expect_eq(command_count, commanded_at_wait + 1, "close handshakes immediately");
+            expect_eq(response_status, `ST_PENDING, "accepted close waits for voucher selection");
             saved_invoice = response_data;
             check_invoice(saved_invoice, 0, 5, 1, 3, 10, 30, 0);
             @(negedge clk);
             request_valid = 0;
-            invoice_ready = 0;
-            transact(`OP_TOTALS, 0, 0, 0, `ST_OK);
-            expect_eq(result[114:112], 4, "exchange stays full");
-            expect_eq(result[121:118], 0, "handoff cleared active contract");
-            expect_eq(result[111:96], 1, "one handoff accounted");
-            transact(`OP_TOTALS, 0, 0, 1, `ST_OK);
-            expect_eq(result[131:116], 1, "one simultaneous exchange counted");
-            expect_eq(result[115:100] >= 5, 1, "queue wait cycles observable");
-            transact(`OP_ACCOUNT, 0, 0, 1, `ST_OK);
-            expect_eq(result[63:0], 57, "same-bay pop and push preserve exposure");
-            expect_eq(result[127:64], 3, "only head already delivered");
-            expect_eq(result[146:144], 4, "pending count does not double update");
-
-            for (j = 2; j <= 4; j = j + 1) begin
-                check_invoice(invoice_data, 0, j[15:0], 1, 3, j, j * 3, 0);
-                ship_invoice(invoice_data);
+            request_data = 0;
+            // Hold the receiver paused for several beats; the presented spool
+            // head stays stable while no new voucher selection is possible.
+            repeat (5) begin
+                #1;
+                expect_eq(invoice_data, full_head, "full queue head stable while receiver pauses");
+                @(posedge clk);
+                #1;
+                expect_eq(invoice_data, full_head, "presented voucher unchanged across beats");
+                @(negedge clk);
             end
-            ship_invoice(saved_invoice);
+            expect_eq(transfer_count, delivered_at_wait, "receiver still accepted nothing");
+
+            // Repeating the same berth close and offering a foreign session id
+            // cannot create a second valid close: the session is already gone.
+            // Repeating the same berth close and offering a foreign session id
+            // cannot create a second valid close: the session is already gone.
+            // Each check is a full negedge-aligned handshake so the one-edge
+            // response pipeline stays in phase.
+            begin : duplicate_guard
+                integer k;
+                for (k = 0; k < 2; k = k + 1) begin
+                    @(negedge clk);
+                    drive(`OP_FINISH, 0, k == 0 ? 16'd5 : 16'd9, 64'd0);
+                    #1;
+                    expect_eq(request_ready, 1, "rejected duplicate still takes a response slot");
+                    @(posedge clk);
+                    #1;
+                    expect_eq(response_status, `ST_NO_SESSION, "only one valid close per berth");
+                    @(negedge clk);
+                    request_valid = 0;
+                    request_data = 0;
+                end
+            end
+            transact(`OP_TOTALS, 0, 0, 0, `ST_OK);
+            expect_eq(result[127:125], 1, "one ordinary closure waiting");
+            expect_eq(result[124:122], 0, "no urgent closure waiting");
+            expect_eq(result[114:112], 4, "spool stays full while waiting area holds the fifth");
+            transact(`OP_ACCOUNT, 0, 0, 1, `ST_OK);
+            expect_eq(result[63:0], 60, "waiting closure already books its receivable");
+            transact(`OP_TOTALS, 0, 0, 0, `ST_OK);
+            expect_eq(result[127:125], 1, "rejected duplicate never enters the waiting area");
+
+            // Resume the receiver one beat at a time. The first pop releases a
+            // spool slot on the same edge that the waiting voucher fills it.
+            @(negedge clk);
+            expect_eq(invoice_data, full_head, "head still the original settled voucher");
+            invoice_ready = 1;
+            #1;
+            @(posedge clk);
+            #1;
+            expect_eq(last_invoice, full_head, "oldest delivered before waiting voucher is promoted");
+            @(negedge clk);
+            invoice_ready = 0;
+            expect_eq(invoice_valid, 1, "promoted voucher now presented");
+            check_invoice(invoice_data, 0, 2, 1, 3, 2, 6, 0);
+
+            // Drain the remaining spool in strict FIFO order; the promoted
+            // waiting voucher is the last to be handed over.
+            check_invoice(invoice_data, 0, 2, 1, 3, 2, 6, 0);
+            ship_invoice(invoice_data);
+            check_invoice(invoice_data, 0, 3, 1, 3, 3, 9, 0);
+            ship_invoice(invoice_data);
+            check_invoice(invoice_data, 0, 4, 1, 3, 4, 12, 0);
+            ship_invoice(invoice_data);
+            check_invoice(invoice_data, 0, 5, 1, 3, 10, 30, 0);
+            ship_invoice(invoice_data);
             expect_eq(invoice_valid, 0, "queue emptied");
             expect_eq(invoice_data, 0, "no stale external invoice on empty");
+
+            transact(`OP_TOTALS, 0, 0, 0, `ST_OK);
+            expect_eq(result[114:112], 0, "spool and waiting area both drain");
+            expect_eq(result[127:125], 0, "ordinary waiting area drained");
+            expect_eq(result[124:122], 0, "urgent waiting area stayed empty");
+            expect_eq(result[121:118], 0, "accepted close released the active contract");
+            expect_eq(result[111:96], 5, "every handoff counted on a real handshake");
+            transact(`OP_TOTALS, 0, 0, 1, `ST_OK);
+            expect_eq(result[131:116], 1, "one simultaneous exchange counted");
+            expect_eq(result[115:100] >= 5, 1, "spool wait cycles observable");
             transact(`OP_ACCOUNT, 0, 0, 1, `ST_OK);
-            expect_eq(result[63:0], 0, "every enqueued amount transferred");
-            expect_eq(result[127:64], 60, "forwarded amount exactly matches confirmed amount");
-            expect_eq(result[146:144], 0, "no outstanding invoices");
-            $display("Queue boundary: four retained, fifth waits five clocks, same-edge pop/push, settled 60 and delivered 60");
+            expect_eq(result[127:64], 60, "all five vouchers delivered in order");
+            expect_eq(result[146:144], 0, "pending count does not double update");
+            expect_eq(result[63:0], 0, "no receivable left awaiting delivery");
+            $display("Queue boundary: fifth close accepted in parallel wait, spool FIFO and same-edge exchange preserved, settled 60 and delivered 60");
         end
     endtask
 
@@ -233,8 +284,12 @@ module ledger_tb;
             transact(`OP_EVENT, 0, 0, event_high, `ST_OK);
             expect_eq(result[31:0], event_high, "receipt address");
             expect_eq(result[43:40], `OP_FINISH, "last recorded command was close");
+            expect_eq(result[74:70], `ST_NO_SESSION, "duplicate close rejected and retained in audit");
+            // The accepted fifth close sits two entries before the duplicate pair.
+            transact(`OP_EVENT, 0, 0, event_high - 2, `ST_OK);
+            expect_eq(result[43:40], `OP_FINISH, "queued close retained as a finish event");
             expect_eq(result[69:54], 5, "receipt names fifth original session");
-            expect_eq(result[74:70], `ST_OK, "only actual accepted finish logged");
+            expect_eq(result[74:70], `ST_PENDING, "queued accepted finish logged with pending verdict");
             expect_eq(result[115:112], 8, "query reads the current retention");
             transact(`OP_CLEAR, 0, 0, 1, `ST_EPOCH);
             transact(`OP_CLEAR, 0, 0, 0, `ST_OK);
@@ -318,6 +373,158 @@ module ledger_tb;
         end
     endtask
 
+    // 端到端并行关账：账单槽饱和后，应急与普通合格关账都被即时受理到各自
+    // 的等待区，互不阻塞；恢复出口后按 2/4 机会界限选派，凭证身份稳定，
+    // 同泊位重复关账只产生一个有效关闭。
+    task parallel_closure;
+        integer b;
+        integer sid;
+        reg [159:0] urgent_invoice;
+        reg [159:0] normal_invoice;
+        begin
+            reset_bus();
+            add_rate(0, 0, 2);
+            add_rate(1, 0, 7);
+            add_rate(2, 0, 11);
+            add_rate(3, 0, 13);
+            // 先填满四个可见账单槽（泊位 0..3 的普通关账）。
+            for (b = 0; b < 4; b = b + 1) begin
+                sid = 10 + b;
+                open_bay(b[1:0], sid[15:0], b[1:0], 50 + b, 30);
+                sample(b[1:0], sid[15:0], 50 + b, 0, 24'd100, `ST_OK);
+                sample(b[1:0], sid[15:0], 50 + b, 1, 24'd105, `ST_OK);
+                transact(`OP_FINISH, b[1:0], sid[15:0], 0, `ST_OK);
+            end
+            transact(`OP_TOTALS, 0, 0, 0, `ST_OK);
+            expect_eq(result[114:112], 4, "spool saturated before parallel waits");
+
+            // 泊位 0 的新会话走普通等待，泊位 1 的新会话走应急等待。
+            open_bay(0, 16'd20, 0, 60, 30);
+            sample(0, 20, 60, 0, 200, `ST_OK);
+            sample(0, 20, 60, 1, 204, `ST_OK);
+            open_bay(1, 16'd21, 1, 61, 30);
+            sample(1, 21, 61, 0, 300, `ST_OK);
+            sample(1, 21, 61, 1, 303, `ST_OK);
+
+            // 普通关账：data[0]=0，受理但凭证等待。
+            transact(`OP_FINISH, 0, 20, 0, `ST_PENDING);
+            normal_invoice = response_data;
+            check_invoice(normal_invoice, 0, 20, 1, 2, 4, 8, 0);
+            // 应急关账：data[0]=1，受理到独立的应急等待区。
+            transact(`OP_FINISH, 1, 21, 64'd1, `ST_PENDING);
+            urgent_invoice = response_data;
+            check_invoice(urgent_invoice, 1, 21, 1, 7, 3, 21, 0);
+
+            transact(`OP_TOTALS, 0, 0, 0, `ST_OK);
+            expect_eq(result[124:122], 1, "one urgent closure waiting");
+            expect_eq(result[127:125], 1, "one normal closure waiting");
+            expect_eq(result[114:112], 4, "visible spool still full while both classes wait");
+
+            // 同泊位重复结束与会话号冲突均不得再产生有效关闭。
+            transact(`OP_FINISH, 0, 20, 0, `ST_NO_SESSION);
+            transact(`OP_FINISH, 1, 99, 64'd1, `ST_NO_SESSION);
+            transact(`OP_TOTALS, 0, 0, 0, `ST_OK);
+            expect_eq(result[124:122], 1, "urgent wait unchanged after duplicate");
+            expect_eq(result[127:125], 1, "normal wait unchanged after duplicate");
+
+            // 恢复出口：弹掉四张已呈现的凭证，等待凭证按界限补位。
+            for (b = 0; b < 4; b = b + 1)
+                ship_invoice(invoice_data);
+            // 第一个腾出的机会优先选派应急（两机会界限）。
+            check_invoice(invoice_data, 1, 21, 1, 7, 3, 21, 0);
+            expect_eq(invoice_data, urgent_invoice, "urgent voucher promoted unchanged");
+            ship_invoice(invoice_data);
+            // 随后普通凭证得到选派（四机会界限内）。
+            check_invoice(invoice_data, 0, 20, 1, 2, 4, 8, 0);
+            expect_eq(invoice_data, normal_invoice, "normal voucher promoted unchanged");
+            ship_invoice(invoice_data);
+            expect_eq(invoice_valid, 0, "all waiting vouchers handed over");
+
+            transact(`OP_TOTALS, 0, 0, 0, `ST_OK);
+            expect_eq(result[124:122], 0, "urgent waiting area drained");
+            expect_eq(result[127:125], 0, "normal waiting area drained");
+            expect_eq(result[111:96], 6, "six real handshakes counted, one per accepted close");
+            expect_eq(result[149:134] >= 2, 1, "at least two new-voucher dispatch opportunities observed");
+            expect_eq(result[152:150], 1, "one urgent selection recorded");
+            expect_eq(result[155:153], 1, "one normal selection recorded");
+            $display("Parallel closure: urgent and normal accepted without blocking, bounds honored, six stable vouchers delivered");
+        end
+    endtask
+
+    // 同拍竞争回归：账单槽满且等待区有凭证时，一次同拍弹出若与新到关账
+    // 重合，弹出信用必须先满足等待选派，新关账转入等待，任何凭证都不得丢失。
+    task concurrent_credit;
+        integer b;
+        integer sid;
+        integer hands;
+        begin
+            reset_bus();
+            add_rate(0, 0, 5);
+            add_rate(1, 0, 7);
+            add_rate(2, 0, 11);
+            add_rate(3, 0, 13);
+            for (b = 0; b < 4; b = b + 1) begin
+                sid = 10 + b;
+                open_bay(b[1:0], sid[15:0], b[1:0], 50 + b, 30);
+                sample(b[1:0], sid[15:0], 50 + b, 0, 24'd100, `ST_OK);
+                sample(b[1:0], sid[15:0], 50 + b, 1, 24'd105, `ST_OK);
+                transact(`OP_FINISH, b[1:0], sid[15:0], 0, `ST_OK);
+            end
+            // 两张等待凭证：泊位 0 普通、泊位 1 应急。
+            open_bay(0, 16'd20, 0, 60, 30);
+            sample(0, 20, 60, 0, 200, `ST_OK);
+            sample(0, 20, 60, 1, 204, `ST_OK);
+            transact(`OP_FINISH, 0, 20, 0, `ST_PENDING);
+            open_bay(1, 16'd21, 1, 61, 30);
+            sample(1, 21, 61, 0, 300, `ST_OK);
+            sample(1, 21, 61, 1, 303, `ST_OK);
+            transact(`OP_FINISH, 1, 21, 64'd1, `ST_PENDING);
+            // 第一次弹出：应急凭证选派补位，仍剩一张普通等待。
+            ship_invoice(invoice_data);
+            transact(`OP_TOTALS, 0, 0, 0, `ST_OK);
+            expect_eq(result[127:125], 1, "one normal waiter remains after urgent dispatch");
+            expect_eq(result[114:112], 4, "spool refilled to full after dispatch");
+
+            // 准备泊位 2 的合格关账，在同拍弹出（信用）时驱动它。
+            open_bay(2, 16'd30, 2, 70, 30);
+            sample(2, 30, 70, 0, 400, `ST_OK);
+            sample(2, 30, 70, 1, 404, `ST_OK);
+            @(negedge clk);
+            invoice_ready = 1;
+            drive(`OP_FINISH, 2, 30, 0);
+            #1;
+            expect_eq(request_ready, 1, "concurrent close accepted on the credit edge");
+            @(posedge clk);
+            #1;
+            expect_eq(response_status, `ST_PENDING, "new close queues behind the waiting voucher");
+            @(negedge clk);
+            request_valid = 0;
+            invoice_ready = 0;
+            transact(`OP_TOTALS, 0, 0, 0, `ST_OK);
+            expect_eq(result[127:125], 1, "new close retained, not dropped on the colliding edge");
+            expect_eq(result[114:112], 4, "spool never exceeds its four-slot depth");
+
+            // 继续逐拍恢复出口，全部七张凭证必须经真实握手交账。
+            hands = 0;
+            while (hands < 10) begin
+                @(negedge clk);
+                if (invoice_valid)
+                    ship_invoice(invoice_data);
+                else begin
+                    @(posedge clk);
+                    #1;
+                end
+                hands = hands + 1;
+            end
+            transact(`OP_TOTALS, 0, 0, 0, `ST_OK);
+            expect_eq(result[111:96], 7, "all seven accepted vouchers delivered by real handshake");
+            expect_eq(result[114:112], 0, "spool fully drained");
+            expect_eq(result[127:125], 0, "normal waiting area drained");
+            expect_eq(result[124:122], 0, "urgent waiting area drained");
+            $display("Concurrent credit: pop credit serves waiters first, no voucher lost, seven handoffs");
+        end
+    endtask
+
     initial begin
         if ($value$plusargs("vcd=%s", wave_path)) begin
             $dumpfile(wave_path);
@@ -327,6 +534,8 @@ module ledger_tb;
         queue_pressure();
         log_boundaries();
         interleaved_scoreboard();
+        parallel_closure();
+        concurrent_credit();
         $display("PASS ledger: %0d assertions", assertions);
         $finish;
     end

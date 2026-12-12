@@ -24,8 +24,24 @@ module shore_ledger (
     wire fire;
     wire well_formed;
     wire closing;
+    wire queued_close;
     wire invoice_space;
+    wire invoice_free_slot;
+    wire any_waiting;
+    wire urgent_space;
+    wire normal_space;
+    wire dispatch_pulse;
+    wire dispatch_urgent;
+    wire [159:0] dispatch_record;
+    wire [2:0] urgent_occupancy;
+    wire [2:0] normal_occupancy;
+    wire [2:0] urgent_high_water;
+    wire [2:0] normal_high_water;
+    wire [15:0] dispatch_opportunities;
+    wire [15:0] urgent_selected;
+    wire [15:0] normal_selected;
     wire [4:0] decision;
+    wire [4:0] effective_decision = queued_close ? `ST_PENDING : decision;
     wire [159:0] answer;
     wire changes;
     wire [4:0] policy_status;
@@ -110,9 +126,20 @@ module shore_ledger (
     wire account_limited;
 
     wire is_cancel = request_op == `OP_CANCEL;
+    wire request_urgent = request_data[0];
+    // 只要任一等待区有凭证，同拍弹出释放的槽位就归等待选派使用，新到关账
+    // 不能走旁路抢占，避免直入与等待选派在同一拍争用一个槽而丢凭证。
+    assign any_waiting = (urgent_occupancy != 0) || (normal_occupancy != 0);
+    wire bypass_allowed = invoice_free_slot || !any_waiting;
     wire rate_commit = fire && request_op == `OP_RATE_SET && decision == `ST_OK;
     wire open_session = fire && request_op == `OP_START && decision == `ST_OK;
-    wire post_invoice = fire && closing;
+    // A qualified close is settled at acceptance: it either bypasses straight
+    // into the spool or enters the urgent/normal waiting area. Only one valid
+    // close can be accepted because the session closes on this same edge.
+    wire accept_close = fire && (closing || queued_close);
+    wire post_invoice = accept_close;
+    wire spool_push = closing || dispatch_pulse;
+    wire [159:0] spool_record = closing ? invoice_record : dispatch_record;
     wire sample_capture = fire && well_formed && request_op == `OP_SAMPLE &&
                           instrument_status == `ST_OK;
     wire sample_commit = sample_capture && sample_status == `ST_OK;
@@ -122,7 +149,8 @@ module shore_ledger (
     wire handoff = invoice_valid && invoice_ready;
     wire note_event = fire && changes;
     wire clear_commit = fire && request_op == `OP_CLEAR && decision == `ST_OK;
-    wire can_clear = !any_active && occupancy == 0;
+    wire can_clear = !any_active && occupancy == 0 &&
+                     urgent_occupancy == 0 && normal_occupancy == 0;
     wire [23:0] log_units = sample_commit ? sample_units : 24'b0;
     wire [7:0] log_gap = sample_commit ? sample_gap : 8'b0;
     wire log_wrap = sample_commit && sample_wrap;
@@ -192,6 +220,13 @@ module shore_ledger (
             totals_view[114:112] = occupancy;
             totals_view[117:115] = high_water;
             totals_view[121:118] = active_mask;
+            totals_view[124:122] = urgent_occupancy;
+            totals_view[127:125] = normal_occupancy;
+            totals_view[130:128] = urgent_high_water;
+            totals_view[133:131] = normal_high_water;
+            totals_view[149:134] = dispatch_opportunities;
+            totals_view[152:150] = urgent_selected[2:0];
+            totals_view[155:153] = normal_selected[2:0];
         end
 
         account_view = 0;
@@ -221,9 +256,13 @@ module shore_ledger (
         .request_session(request_session),
         .request_data(request_data),
         .invoice_space(invoice_space),
+        .bypass_allowed(bypass_allowed),
+        .urgent_space(urgent_space),
+        .normal_space(normal_space),
         .decision(decision),
         .decision_data(answer),
         .closing(closing),
+        .queued_close(queued_close),
         .fire(fire),
         .well_formed(well_formed),
         .response_valid(response_valid),
@@ -330,9 +369,10 @@ module shore_ledger (
 
     invoice_spool spool (
         .clk(clk), .rst(rst),
-        .push(post_invoice),
-        .record(invoice_record),
+        .push(spool_push),
+        .record(spool_record),
         .can_push(invoice_space),
+        .free_slot(invoice_free_slot),
         .invoice_valid(invoice_valid),
         .invoice_ready(invoice_ready),
         .invoice_data(invoice_data),
@@ -341,6 +381,26 @@ module shore_ledger (
         .handed_off(handed_off),
         .wait_cycles(wait_cycles),
         .exchanges(exchanges)
+    );
+
+    closure_dispatch pending_closures (
+        .clk(clk), .rst(rst),
+        .accept(fire && queued_close),
+        .urgent(request_urgent),
+        .accept_record(invoice_record),
+        .spool_credit(invoice_space),
+        .urgent_space(urgent_space),
+        .normal_space(normal_space),
+        .dispatch(dispatch_pulse),
+        .dispatch_urgent(dispatch_urgent),
+        .dispatch_record(dispatch_record),
+        .urgent_occupancy(urgent_occupancy),
+        .normal_occupancy(normal_occupancy),
+        .urgent_high_water(urgent_high_water),
+        .normal_high_water(normal_high_water),
+        .dispatch_opportunities(dispatch_opportunities),
+        .urgent_selected(urgent_selected),
+        .normal_selected(normal_selected)
     );
 
     berth_accounts accounts (
@@ -374,7 +434,7 @@ module shore_ledger (
         .event_bay(request_bay),
         .event_tag(request_tag),
         .event_session(request_session),
-        .event_status(decision),
+        .event_status(effective_decision),
         .event_units(log_units),
         .event_gap(log_gap),
         .event_wrap(log_wrap),

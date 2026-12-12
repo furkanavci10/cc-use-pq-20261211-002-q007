@@ -4,6 +4,7 @@ module invoice_spool (
     input wire push,
     input wire [159:0] record,
     output wire can_push,
+    output wire free_slot,
     output wire invoice_valid,
     input wire invoice_ready,
     output wire [159:0] invoice_data,
@@ -23,6 +24,9 @@ module invoice_spool (
     assign invoice_valid = !rst && occupancy != 0;
     assign invoice_data = invoice_valid ? slots[head] : 160'b0;
     assign can_push = !rst && (occupancy < 4 || pop);
+    // 真正空闲的槽位（不依赖同拍弹出）。等待区选派可以使用同拍弹出释放的
+    // 槽，但新到的直入关账在已有等待凭证时不得抢占这种弹出信用。
+    assign free_slot = !rst && occupancy < 4;
 
     function [15:0] increase;
         input [15:0] previous;
